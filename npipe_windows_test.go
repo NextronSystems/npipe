@@ -3,6 +3,7 @@ package npipe
 import (
 	"bufio"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -10,9 +11,13 @@ import (
 	"net/rpc"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -182,7 +187,7 @@ func TestCloseFileHandles(t *testing.T) {
 			conn, err := ln.Accept()
 			if err != nil {
 				// Ignore errors produced by a closed listener.
-				if err != ErrClosed {
+				if !errors.Is(err, ErrClosed) {
 					t.Errorf("ln.Accept(): %v", err.Error())
 				}
 				break
@@ -282,11 +287,9 @@ func TestReadDeadline(t *testing.T) {
 	if err == nil {
 		t.Error("Pipe read timeout returned nil error")
 	} else {
-		pe, ok := err.(PipeError)
-		if !ok {
-			t.Errorf("Got wrong error returned, expected PipeError, got '%t'", err)
-		}
-		if !pe.Timeout() {
+		if pe, ok := err.(*PipeError); !ok {
+			t.Errorf("Got wrong error returned, expected *PipeError, got '%v'", err)
+		} else if !pe.Timeout() {
 			t.Error("Pipe read timeout didn't return an error indicating the timeout")
 		}
 	}
@@ -347,11 +350,9 @@ func TestWriteDeadline(t *testing.T) {
 	if err == nil {
 		t.Error("Pipe write timeout returned nil error")
 	} else {
-		pe, ok := err.(PipeError)
-		if !ok {
-			t.Errorf("Got wrong error returned, expected PipeError, got '%t'", err)
-		}
-		if !pe.Timeout() {
+		if pe, ok := err.(*PipeError); !ok {
+			t.Errorf("Got wrong error returned, expected *PipeError, got '%v'", err)
+		} else if !pe.Timeout() {
 			t.Error("Pipe write timeout didn't return an error indicating the timeout")
 		}
 	}
@@ -370,11 +371,9 @@ func TestDialTimeout(t *testing.T) {
 	if err == nil {
 		t.Error("DialTimeout returned nil error after timeout")
 	} else {
-		pe, ok := err.(PipeError)
-		if !ok {
-			t.Errorf("Got wrong error returned, expected PipeError, got '%t'", err)
-		}
-		if !pe.Timeout() {
+		if pe, ok := err.(*PipeError); !ok {
+			t.Errorf("Got wrong error returned, expected *PipeError, got '%v'", err)
+		} else if !pe.Timeout() {
 			t.Error("Dial timeout didn't return an error indicating the timeout")
 		}
 	}
@@ -460,7 +459,7 @@ func TestGoRPC(t *testing.T) {
 			conn, err := ln.Accept()
 			if err != nil {
 				// Ignore errors produced by a closed listener.
-				if err != ErrClosed {
+				if !errors.Is(err, ErrClosed) {
 					t.Errorf("ln.Accept(): %v", err.Error())
 				}
 				break
@@ -553,7 +552,7 @@ func wait(wg *sync.WaitGroup) <-chan struct{} {
 func startServer(ln *PipeListener, iter int, t *testing.T) {
 	for {
 		conn, err := ln.Accept()
-		if err == ErrClosed {
+		if errors.Is(err, ErrClosed) {
 			return
 		}
 		if err != nil {
@@ -653,5 +652,63 @@ func checkDeadline(deadline, end time.Time, t *testing.T) {
 	// more after the expected timeout.
 	if diff > 500*time.Millisecond {
 		t.Fatalf("Ended significantly (%v) after deadline", diff)
+	}
+}
+
+// TestDialImpersonationLevel ensures Dial restricts the server to SecurityIdentification,
+// so a squatting server can't impersonate the client.
+func TestDialImpersonationLevel(t *testing.T) {
+	address := `\\.\pipe\TestDialImpersonationLevel`
+	ln, err := Listen(address)
+	if err != nil {
+		t.Fatalf("Listen(%q): %v", address, err)
+	}
+	defer ln.Close()
+
+	go func() {
+		c, err := Dial(address)
+		if err != nil {
+			t.Errorf("Error from dial: %v", err)
+			return
+		}
+		defer c.Close()
+		c.Write([]byte{0})
+		c.Read(make([]byte, 1)) // keep the connection open until the server is done
+	}()
+
+	conn, err := ln.AcceptPipe()
+	if err != nil {
+		t.Fatalf("Error from accept: %v", err)
+	}
+	defer conn.Close()
+	// impersonation requires the server to have read from the pipe
+	if _, err := conn.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("Error reading from pipe: %v", err)
+	}
+	defer conn.Write([]byte{0})
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	impersonate := windows.NewLazySystemDLL("advapi32.dll").NewProc("ImpersonateNamedPipeClient")
+	if r, _, err := impersonate.Call(uintptr(conn.handle)); r == 0 {
+		t.Fatalf("ImpersonateNamedPipeClient: %v", err)
+	}
+	var token windows.Token
+	err = windows.OpenThreadToken(windows.CurrentThread(), windows.TOKEN_QUERY, true, &token)
+	if rerr := windows.RevertToSelf(); rerr != nil {
+		t.Fatalf("RevertToSelf: %v", rerr)
+	}
+	if err != nil {
+		t.Fatalf("OpenThreadToken: %v", err)
+	}
+	defer token.Close()
+
+	var level, n uint32
+	if err := windows.GetTokenInformation(token, windows.TokenImpersonationLevel,
+		(*byte)(unsafe.Pointer(&level)), uint32(unsafe.Sizeof(level)), &n); err != nil {
+		t.Fatalf("GetTokenInformation: %v", err)
+	}
+	if level != windows.SecurityIdentification {
+		t.Fatalf("Got impersonation level %d, expected SecurityIdentification (%d)", level, windows.SecurityIdentification)
 	}
 }
